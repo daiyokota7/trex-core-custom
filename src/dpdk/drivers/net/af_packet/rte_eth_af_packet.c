@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/filter.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -35,6 +36,9 @@
 #define ETH_AF_PACKET_FRAMESIZE_ARG	"framesz"
 #define ETH_AF_PACKET_FRAMECOUNT_ARG	"framecnt"
 #define ETH_AF_PACKET_QDISC_BYPASS_ARG	"qdisc_bypass"
+#define ETH_AF_PACKET_EXCLUDE_SUBNET_ARG	"exclude_subnet"
+#define ETH_AF_PACKET_MAX_EXCLUDE_SUBNETS	64
+#define ETH_AF_PACKET_MAX_BPF_INSNS	2048
 
 #define DFLT_FRAME_SIZE		(1 << 11)
 #define DFLT_FRAME_COUNT	(1 << 9)
@@ -90,6 +94,7 @@ static const char *valid_arguments[] = {
 	ETH_AF_PACKET_FRAMESIZE_ARG,
 	ETH_AF_PACKET_FRAMECOUNT_ARG,
 	ETH_AF_PACKET_QDISC_BYPASS_ARG,
+	ETH_AF_PACKET_EXCLUDE_SUBNET_ARG,
 	NULL
 };
 
@@ -136,7 +141,319 @@ static inline void rte_pktmbuf_insert_stripped_vlan_layer(struct rte_mbuf *m, ui
     vlan_tag = rte_bswap32(vlan_tag);
     memcpy(data_start + skip_size, &vlan_tag, insert_size);
 }
+
 #endif
+
+/*
+ * Optional IPv4 subnet exclusion for AF_PACKET sockets.
+ * Supports untagged, single VLAN and QinQ Ethernet frames.
+ */
+struct af_packet_ipv4_subnet {
+	uint32_t network;
+	uint32_t mask;
+};
+
+struct af_packet_bpf_builder {
+	struct sock_filter code[ETH_AF_PACKET_MAX_BPF_INSNS];
+	unsigned int len;
+	unsigned int labels[6];
+	unsigned int label_set;
+	struct {
+		unsigned int insn;
+		unsigned int label;
+	} patches[16];
+	unsigned int patch_count;
+};
+
+enum af_packet_bpf_label {
+	AF_BPF_UNTAGGED_IPV4 = 0,
+	AF_BPF_VLAN_PARSE,
+	AF_BPF_QINQ_PARSE,
+	AF_BPF_VLAN_IPV4,
+	AF_BPF_QINQ_IPV4,
+	AF_BPF_ACCEPT
+};
+
+static int
+af_packet_bpf_emit(struct af_packet_bpf_builder *builder, uint16_t code,
+		   uint8_t jt, uint8_t jf, uint32_t k)
+{
+	struct sock_filter *insn;
+
+	if (builder->len >= ETH_AF_PACKET_MAX_BPF_INSNS)
+		return -1;
+
+	insn = &builder->code[builder->len++];
+	insn->code = code;
+	insn->jt = jt;
+	insn->jf = jf;
+	insn->k = k;
+	return 0;
+}
+
+/* Emit a conditional equality test and a patchable long jump. */
+static int
+af_packet_bpf_emit_equal_jump(struct af_packet_bpf_builder *builder,
+			      uint32_t value,
+			      enum af_packet_bpf_label label)
+{
+	unsigned int jump_insn;
+
+	if (builder->patch_count >=
+	    sizeof(builder->patches) / sizeof(builder->patches[0]))
+		return -1;
+
+	if (af_packet_bpf_emit(builder, BPF_JMP | BPF_JEQ | BPF_K,
+			       0, 1, value) < 0)
+		return -1;
+
+	jump_insn = builder->len;
+	if (af_packet_bpf_emit(builder, BPF_JMP | BPF_JA, 0, 0, 0) < 0)
+		return -1;
+
+	builder->patches[builder->patch_count].insn = jump_insn;
+	builder->patches[builder->patch_count].label = label;
+	builder->patch_count++;
+	return 0;
+}
+
+/* Emit an unconditional, patchable long jump. */
+static int
+af_packet_bpf_emit_jump(struct af_packet_bpf_builder *builder,
+			      enum af_packet_bpf_label label)
+{
+	unsigned int jump_insn;
+
+	if (builder->patch_count >=
+	    sizeof(builder->patches) / sizeof(builder->patches[0]))
+		return -1;
+
+	jump_insn = builder->len;
+	if (af_packet_bpf_emit(builder, BPF_JMP | BPF_JA, 0, 0, 0) < 0)
+		return -1;
+
+	builder->patches[builder->patch_count].insn = jump_insn;
+	builder->patches[builder->patch_count].label = label;
+	builder->patch_count++;
+	return 0;
+}
+
+/*
+ * Parse semicolon-separated IPv4 CIDRs. Network and mask are stored
+ * in host byte order, matching the values loaded by classic BPF.
+ */
+static int
+parse_exclude_subnets(const char *value,
+		      struct af_packet_ipv4_subnet *subnets,
+		      unsigned int *subnet_count)
+{
+	char *copy, *saveptr = NULL, *token;
+	unsigned int count = 0;
+
+	*subnet_count = 0;
+	if (value == NULL || value[0] == '\0')
+		return 0;
+	if (value[0] == ';' || value[strlen(value) - 1] == ';' ||
+	    strstr(value, ";;") != NULL)
+		return -EINVAL;
+
+	copy = strdup(value);
+	if (copy == NULL)
+		return -ENOMEM;
+
+	token = strtok_r(copy, ";", &saveptr);
+	while (token != NULL) {
+		char *slash, *endptr, *begin = token;
+		long prefix;
+		size_t len;
+		struct in_addr address;
+		uint32_t mask;
+
+		while (*begin == ' ' || *begin == '\t')
+			begin++;
+		len = strlen(begin);
+		while (len > 0 &&
+		       (begin[len - 1] == ' ' || begin[len - 1] == '\t'))
+			begin[--len] = '\0';
+
+		if (len == 0 || count >= ETH_AF_PACKET_MAX_EXCLUDE_SUBNETS)
+			goto invalid;
+
+		slash = strchr(begin, '/');
+		if (slash == NULL || strchr(slash + 1, '/') != NULL)
+			goto invalid;
+		*slash++ = '\0';
+		if (*slash == '\0')
+			goto invalid;
+
+		errno = 0;
+		prefix = strtol(slash, &endptr, 10);
+		if (errno != 0 || *endptr != '\0' || prefix < 0 || prefix > 32)
+			goto invalid;
+		if (inet_pton(AF_INET, begin, &address) != 1)
+			goto invalid;
+
+		mask = prefix == 0 ? 0 :
+			(uint32_t)(0xffffffffU << (32 - prefix));
+		subnets[count].mask = mask;
+		subnets[count].network = ntohl(address.s_addr) & mask;
+		count++;
+		token = strtok_r(NULL, ";", &saveptr);
+	}
+
+	free(copy);
+	if (count == 0)
+		return -EINVAL;
+	*subnet_count = count;
+	return 0;
+
+invalid:
+	free(copy);
+	return -EINVAL;
+}
+
+/*
+ * For each CIDR, check both source and destination addresses.
+ * A match immediately returns 0 (drop); otherwise execution continues.
+ */
+static int
+af_packet_bpf_emit_address_checks(struct af_packet_bpf_builder *builder,
+				  unsigned int src_offset,
+				  unsigned int dst_offset,
+				  const struct af_packet_ipv4_subnet *subnets,
+				  unsigned int subnet_count)
+{
+	unsigned int i, side;
+
+	for (side = 0; side < 2; side++) {
+		unsigned int offset = side == 0 ? src_offset : dst_offset;
+
+		for (i = 0; i < subnet_count; i++) {
+			if (af_packet_bpf_emit(builder,
+					       BPF_LD | BPF_W | BPF_ABS,
+					       0, 0, offset) < 0 ||
+			    af_packet_bpf_emit(builder,
+					       BPF_ALU | BPF_AND | BPF_K,
+					       0, 0, subnets[i].mask) < 0 ||
+			    af_packet_bpf_emit(builder,
+					       BPF_JMP | BPF_JEQ | BPF_K,
+					       0, 1, subnets[i].network) < 0 ||
+			    af_packet_bpf_emit(builder,
+					       BPF_RET | BPF_K,
+					       0, 0, 0) < 0)
+				return -1;
+		}
+	}
+	return 0;
+}
+
+static int
+attach_exclude_subnet_filter(int sockfd,
+			     const struct af_packet_ipv4_subnet *subnets,
+			     unsigned int subnet_count)
+{
+	struct af_packet_bpf_builder builder = { 0 };
+	struct sock_fprog filter;
+	unsigned int i;
+
+	/* No configured subnet means no BPF filter is attached. */
+	if (subnet_count == 0)
+		return 0;
+
+	/* Ethernet type at offset 12. */
+	if (af_packet_bpf_emit(&builder, BPF_LD | BPF_H | BPF_ABS,
+			       0, 0, 12) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_IP,
+					  AF_BPF_UNTAGGED_IPV4) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_8021Q,
+					  AF_BPF_VLAN_PARSE) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_8021AD,
+					  AF_BPF_VLAN_PARSE) < 0 ||
+	    af_packet_bpf_emit_jump(&builder, AF_BPF_ACCEPT) < 0)
+		return -1;
+
+	/* One VLAN tag: encapsulated EtherType at offset 16. */
+	builder.labels[AF_BPF_VLAN_PARSE] = builder.len;
+	builder.label_set |= 1U << AF_BPF_VLAN_PARSE;
+	if (af_packet_bpf_emit(&builder, BPF_LD | BPF_H | BPF_ABS,
+			       0, 0, 16) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_IP,
+					  AF_BPF_VLAN_IPV4) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_8021Q,
+					  AF_BPF_QINQ_PARSE) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_8021AD,
+					  AF_BPF_QINQ_PARSE) < 0 ||
+	    af_packet_bpf_emit_jump(&builder, AF_BPF_ACCEPT) < 0)
+		return -1;
+
+	/* Two VLAN tags: encapsulated EtherType at offset 20. */
+	builder.labels[AF_BPF_QINQ_PARSE] = builder.len;
+	builder.label_set |= 1U << AF_BPF_QINQ_PARSE;
+	if (af_packet_bpf_emit(&builder, BPF_LD | BPF_H | BPF_ABS,
+			       0, 0, 20) < 0 ||
+	    af_packet_bpf_emit_equal_jump(&builder, ETH_P_IP,
+					  AF_BPF_QINQ_IPV4) < 0 ||
+	    af_packet_bpf_emit_jump(&builder, AF_BPF_ACCEPT) < 0)
+		return -1;
+
+	/* Untagged IPv4: source/destination offsets 26/30. */
+	builder.labels[AF_BPF_UNTAGGED_IPV4] = builder.len;
+	builder.label_set |= 1U << AF_BPF_UNTAGGED_IPV4;
+	if (af_packet_bpf_emit_address_checks(&builder, 26, 30,
+					      subnets, subnet_count) < 0 ||
+	    af_packet_bpf_emit(&builder, BPF_JMP | BPF_JA,
+			       0, 0, 0) < 0)
+		return -1;
+	builder.patches[builder.patch_count].insn = builder.len - 1;
+	builder.patches[builder.patch_count++].label = AF_BPF_ACCEPT;
+
+	/* Single VLAN IPv4: source/destination offsets 30/34. */
+	builder.labels[AF_BPF_VLAN_IPV4] = builder.len;
+	builder.label_set |= 1U << AF_BPF_VLAN_IPV4;
+	if (af_packet_bpf_emit_address_checks(&builder, 30, 34,
+					      subnets, subnet_count) < 0 ||
+	    af_packet_bpf_emit(&builder, BPF_JMP | BPF_JA,
+			       0, 0, 0) < 0)
+		return -1;
+	builder.patches[builder.patch_count].insn = builder.len - 1;
+	builder.patches[builder.patch_count++].label = AF_BPF_ACCEPT;
+
+	/* QinQ IPv4: source/destination offsets 34/38. */
+	builder.labels[AF_BPF_QINQ_IPV4] = builder.len;
+	builder.label_set |= 1U << AF_BPF_QINQ_IPV4;
+	if (af_packet_bpf_emit_address_checks(&builder, 34, 38,
+					      subnets, subnet_count) < 0 ||
+	    af_packet_bpf_emit(&builder, BPF_JMP | BPF_JA,
+			       0, 0, 0) < 0)
+		return -1;
+	builder.patches[builder.patch_count].insn = builder.len - 1;
+	builder.patches[builder.patch_count++].label = AF_BPF_ACCEPT;
+
+	/* All traffic not matching an excluded subnet is accepted. */
+	builder.labels[AF_BPF_ACCEPT] = builder.len;
+	builder.label_set |= 1U << AF_BPF_ACCEPT;
+	if (af_packet_bpf_emit(&builder, BPF_RET | BPF_K,
+			       0, 0, UINT32_MAX) < 0)
+		return -1;
+
+	for (i = 0; i < builder.patch_count; i++) {
+		unsigned int label = builder.patches[i].label;
+		unsigned int insn = builder.patches[i].insn;
+		unsigned int target;
+
+		if (!(builder.label_set & (1U << label)))
+			return -1;
+		target = builder.labels[label];
+		if (target <= insn)
+			return -1;
+		builder.code[insn].k = target - insn - 1;
+	}
+
+	filter.len = (unsigned short)builder.len;
+	filter.filter = builder.code;
+	return setsockopt(sockfd, SOL_SOCKET, SO_ATTACH_FILTER,
+			  &filter, sizeof(filter));
+}
 
 static uint16_t
 eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
@@ -718,6 +1035,10 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 	int rc, tpver, discard;
 	int qsockfd = -1;
 	unsigned int i, q, rdsize;
+	const char *exclude_subnets_value = NULL;
+	struct af_packet_ipv4_subnet exclude_subnets[
+		ETH_AF_PACKET_MAX_EXCLUDE_SUBNETS];
+	unsigned int exclude_subnet_count = 0;
 #if defined(PACKET_FANOUT)
 	int fanout_arg;
 #endif
@@ -733,6 +1054,41 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 		        name);
 		return -1;
 	}
+
+	if (rte_kvargs_count(kvlist, ETH_AF_PACKET_EXCLUDE_SUBNET_ARG) > 1) {
+		PMD_LOG(ERR, "%s: exclude_subnet may only be specified once", name);
+		return -1;
+	}
+	for (k_idx = 0; k_idx < kvlist->count; k_idx++) {
+		pair = &kvlist->pairs[k_idx];
+		if (strcmp(pair->key, ETH_AF_PACKET_EXCLUDE_SUBNET_ARG) == 0) {
+			exclude_subnets_value = pair->value;
+			break;
+		}
+	}
+	if (exclude_subnets_value != NULL) {
+		int parse_rc = parse_exclude_subnets(exclude_subnets_value,
+						     exclude_subnets,
+						     &exclude_subnet_count);
+		if (parse_rc < 0) {
+			PMD_LOG(ERR,
+				"%s: invalid exclude_subnet value (max %u IPv4 CIDRs)",
+				name, ETH_AF_PACKET_MAX_EXCLUDE_SUBNETS);
+			return -1;
+		}
+		PMD_LOG(INFO, "%s: excluding %u IPv4 subnet(s)",
+			name, exclude_subnet_count);
+	}
+
+	/* Restore the iface pair after scanning optional parameters. */
+	pair = NULL;
+	for (k_idx = 0; k_idx < kvlist->count; k_idx++) {
+		pair = &kvlist->pairs[k_idx];
+		if (strcmp(pair->key, ETH_AF_PACKET_IFACE_ARG) == 0)
+			break;
+	}
+	if (pair == NULL || strcmp(pair->key, ETH_AF_PACKET_IFACE_ARG) != 0)
+		return -1;
 
 	PMD_LOG(INFO,
 		"%s: creating AF_PACKET-backed ethdev on numa socket %u",
@@ -814,6 +1170,16 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 		if (qsockfd == -1) {
 			PMD_LOG_ERRNO(ERR,
 				"%s: could not open AF_PACKET socket",
+				name);
+			goto error;
+		}
+
+		rc = attach_exclude_subnet_filter(qsockfd,
+						  exclude_subnets,
+						  exclude_subnet_count);
+		if (rc == -1) {
+			PMD_LOG_ERRNO(ERR,
+				"%s: failed to attach exclude_subnet BPF filter",
 				name);
 			goto error;
 		}
@@ -1178,4 +1544,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_packet,
 	"blocksz=<int> "
 	"framesz=<int> "
 	"framecnt=<int> "
-	"qdisc_bypass=<0|1>");
+	"qdisc_bypass=<0|1> "
+	"exclude_subnet=<IPv4 CIDR[;IPv4 CIDR...]>");

@@ -707,6 +707,9 @@ public:
 struct CGenNode : public CGenNodeBase  {
 
 public:
+    static void *operator new(size_t size);
+    static void operator delete(void *ptr) noexcept;
+
 
     uint32_t        m_src_ip;  /* client ip */
     uint32_t        m_dest_ip; /* server ip */

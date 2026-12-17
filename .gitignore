@@ -94,3 +94,9 @@ scripts/automation/regression/reports/*
 # For not to commit by mistake
 *capwap_internal.py
 
+
+# Local environment settings
+.env
+
+# Local source backups
+*.before*

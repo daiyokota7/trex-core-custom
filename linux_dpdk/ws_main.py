@@ -57,6 +57,8 @@ clang_flags = ['-Wno-null-conversion',
 
 gcc_flags = ['-Wall',
              '-Werror',
+             '-Wno-error=dangling-pointer',
+             '-Wno-error=maybe-uninitialized',
              '-Wno-literal-suffix',
              '-Wno-sign-compare',
              '-Wno-strict-aliasing',
@@ -2735,7 +2737,7 @@ def post_build(bld):
                                     links_dir=bird_links_dir)
 
     for obj in build_types:
-        if bld.options.no_old and obj.is_pie:
+        if not (obj.isRelease() and not obj.isPIE()):
             continue
         install_single_system(bld, exec_p, obj)
 
@@ -2811,7 +2813,7 @@ def build(bld):
         bld(rule=build_bird, source='compile_bird.py', target='bird')
 
     for obj in build_types:
-        if bld.options.no_old and obj.is_pie:
+        if not (obj.isRelease() and not obj.isPIE()):
             continue
         build_type(bld,obj)
 

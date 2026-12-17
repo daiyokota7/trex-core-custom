@@ -20,6 +20,8 @@ limitations under the License.
 */
 
 #include "bp_sim.h"
+#include <new>
+#include <stdlib.h>
 #include "stateful_rx_core.h"
 #include "utl_json.h"
 #include "utl_yaml.h"
@@ -45,6 +47,21 @@ limitations under the License.
 #ifdef VALG
 #include <valgrind/callgrind.h>
 #endif
+
+void *CGenNode::operator new(size_t size) {
+    void *ptr = NULL;
+    const size_t alignment = alignof(CGenNode);
+
+    if (posix_memalign(&ptr, alignment, size) != 0) {
+        throw std::bad_alloc();
+    }
+
+    return ptr;
+}
+
+void CGenNode::operator delete(void *ptr) noexcept {
+    free(ptr);
+}
 
 CPluginCallback * CPluginCallback::callback;
 

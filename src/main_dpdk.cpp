@@ -24,6 +24,7 @@
 #include <pwd.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <zmq.h>
 #include <sys/time.h>
@@ -6468,6 +6469,21 @@ COLD_FUNC void check_pdev_vdev_dummy() {
     uint32_t dev_id = 1e6;
     uint8_t if_index = 0;
     CParserOption *g_opts=&CGlobalInfo::m_options;
+
+    const char *exclude_subnet_env =
+        getenv("TREX_AF_PACKET_EXCLUDE_SUBNET");
+
+    if (exclude_subnet_env != NULL && exclude_subnet_env[0] != '\0') {
+        if (strchr(exclude_subnet_env, ',') != NULL) {
+            fprintf(stderr,
+                    "ERROR: TREX_AF_PACKET_EXCLUDE_SUBNET must not contain commas. "
+                    "Use semicolons to separate CIDRs.\n");
+            exit(1);
+        }
+    } else {
+        exclude_subnet_env = NULL;
+    }
+
     for ( std::string &iface : global_platform_cfg_info.m_if_list ) {
         g_opts->m_dummy_port_map[if_index] = false;
         if ( iface == "dummy" ) {
@@ -6493,6 +6509,12 @@ COLD_FUNC void check_pdev_vdev_dummy() {
             }
         } else if ( iface.find(":") == std::string::npos ) { // not PCI, assume af-packet
             iface = "--vdev=net_af_packet" + std::to_string(dev_id) + ",iface=" + iface;
+
+            if (exclude_subnet_env != NULL) {
+                iface += ",exclude_subnet=";
+                iface += exclude_subnet_env;
+            }
+
             if ( getpagesize() == 4096 ) {
                 // block size should be multiplication of PAGE_SIZE and frame size
                 // frame size should be Jumbo packet size and multiplication of 16
